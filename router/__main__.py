@@ -114,6 +114,23 @@ from .status import render_discovery as status_render_discovery, NOT_WRITTEN_MSG
 from .util import NamespaceEscapeError
 
 
+def _interval(text: str) -> float:
+    """`run --interval`: a finite number of seconds in (0, MAX_INTERVAL_S].
+    Anything else (inf, nan, 0, a negative, more than a day) is a usage error
+    before the loop starts: a router that wrote one status document with a
+    non-finite interval and then died on time.sleep would read healthy for
+    ever (`status.health`)."""
+    from .status import interval_problem
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    why = interval_problem(value)
+    if why is not None:
+        raise argparse.ArgumentTypeError(f"{text!r} {why}")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="router", description="amap-router-local")
     parser.add_argument("--config", required=True, help="path to router config JSON")
@@ -126,7 +143,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     p_run = sub.add_parser("run", help="drain every N seconds, forever")
-    p_run.add_argument("--interval", type=float, required=True, help="seconds between polls")
+    p_run.add_argument("--interval", type=_interval, required=True,
+                       help="seconds between polls: a finite number in (0, 86400]")
 
     # "matrix" is a hidden alias for "peers" — same handler, kept so
     # nothing documented against the L1 CLI breaks.

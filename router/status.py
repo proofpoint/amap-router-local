@@ -81,6 +81,7 @@ Schema (schema=1)::
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
@@ -371,6 +372,28 @@ def read(state_dir: Union[str, Path]) -> Optional[Dict[str, Any]]:
 #: stopped writing — hung, crashed, or never started. The same factor the host
 #: adapter's `router_health` applies to `interval_s`, so the two judges agree.
 STALE_FACTOR = 3
+#: The longest poll interval this router accepts (`run --interval`) or judges
+#: (`health`): one day. Beyond it no freshness bound means anything (the peer
+#: window P is an hour), and a non-finite value would make every age "fresh".
+#: The CLI and health() share it, so the two can never disagree.
+MAX_INTERVAL_S = 86400.0
+
+
+def interval_problem(interval: Any) -> Optional[str]:
+    """Why `interval` is not a usable poll interval, or None: a real number,
+    not a bool, finite, greater than 0 and at most `MAX_INTERVAL_S`. Never
+    raises (a huge int that cannot become a float is a problem, not an error)."""
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+        return "is not a number"
+    try:
+        value = float(interval)
+    except (OverflowError, ValueError):
+        return "is not a finite number"
+    if not math.isfinite(value):
+        return "is not a finite number"
+    if not 0 < value <= MAX_INTERVAL_S:
+        return f"is not in (0, {MAX_INTERVAL_S:g}] seconds"
+    return None
 
 
 def health(doc: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
@@ -392,8 +415,11 @@ def health(doc: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
     if doc is None:
         return False, "unhealthy: no readable status.json (the run loop has not written one)"
     interval = doc.get("interval_s")
-    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+    if interval is None:
         return False, "unhealthy: status.json has no interval_s, so freshness cannot be judged"
+    why = interval_problem(interval)
+    if why is not None:
+        return False, f"unhealthy: status.json's interval_s {why}, so freshness cannot be judged"
     age = _age_seconds(doc.get("last_poll_ts"))
     if age is None:
         return False, "unhealthy: status.json has no parseable last_poll_ts"

@@ -374,7 +374,8 @@ python3 -m router --config C once [--json]                          # drain ever
                                                                       # --json prints the per-instance drain summary
                                                                       # to stdout as {instance: {counter: n}} — the
                                                                       # same shape status.json carries as last_summary
-python3 -m router --config C run --interval N                       # loop forever, poll every N seconds; writes status.json after every poll
+python3 -m router --config C run --interval N                       # loop forever, poll every N seconds (finite, in (0, 86400];
+                                                                      # anything else is a usage error); writes status.json after every poll
 python3 -m router --config C peers [--json]                         # print declared peer lists + the derived allow matrix + the peer task graph (alias: matrix);
                                                                       # --json prints ONLY the graph as {recipient-address: [sender-address, ...]}
 python3 -m router --config C status [--json]                        # print (or dump) the last-written status.json
@@ -427,7 +428,10 @@ poll is within 3x `interval_s` (the same factor the host adapter's
 `router_health` uses), else exit 1, with one line saying why — on stdout when
 healthy, stderr when not. Anything it cannot establish is unhealthy, never
 assumed fine: no readable `status.json`, no `interval_s` (omitted when unknown;
-`once` never writes one), or an unparseable `last_poll_ts`. The image's Docker
+`once` never writes one), an `interval_s` that is not a usable interval (a real
+number, not a bool, finite, greater than 0 and at most 86400 s: NaN, Infinity
+or a huge value would make every age "fresh"), or an unparseable
+`last_poll_ts`. The image's Docker
 `HEALTHCHECK` runs it, so `docker ps` shows `healthy`/`unhealthy`. Plain Docker
 reports that but does not restart on it — `--restart` acts on exit.
 
