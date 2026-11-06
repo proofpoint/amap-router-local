@@ -367,6 +367,59 @@ state/mailbox/state ordering that keeps a mid-crash OR mid-drain reset
 fail-closed rather than half-poisoned, and the pinned-fd removal
 mechanism) lives in `router/reset.py`'s module docstring.
 
+### Sweeping what a de-enrolment left (`sweep-orphan`)
+
+Removing an instance from the config leaves `state_dir/<key>` behind, and
+`reset` refuses a name the config does not know, deliberately. Reset first,
+then de-enrol, is still the cleaner order; `sweep-orphan` is for the
+directory that order did not empty:
+
+```
+python3 -m router --config C sweep-orphan --list          # every key a sweep could act on, read only
+python3 -m router --config C sweep-orphan KEY --dry-run   # exactly what would go and stay, read only
+python3 -m router --config C sweep-orphan KEY --yes       # do it (router stopped; Linux only)
+```
+
+KEY is the directory name under `state_dir`: the instance name, or under a
+registry its logical_id (`--list` prints them, so nobody derives one by
+hand).
+
+**What goes, what stays.** Everything a reset would remove goes; exactly
+what a reset keeps stays (the same predicate, matched at the top level
+only): `audit/`, the transport req_id counter, the peer ledger, the signed-
+peer journal and its index, and under a registry every generation, the
+generations file and the migration journal. The journal is never removed
+because its bookkeeping is global — removing one owner's root would blind
+the journal check for the whole router — and its retention is the
+journal's own sweep's job. So **under a registry the sweep frees little**:
+the bulk of a logical_id's state is its generations, kept so that no req_id
+is ever reissued and no in-flight record is lost.
+
+**What refuses, with nothing touched:** a key that is not a state key (or
+is logical_id-shaped with no registry configured); a reserved `state_dir`
+entry; anything that is not a real directory, or is a symlink; a configured
+name, or one that differs from one only by case; an unreadable registry; a
+logical_id a configured name maps to, or that any active registry entry
+holds; an alias that is still live, or cannot be shown not to be; a kept
+entry of the wrong shape (a symlinked `audit/`, a malformed counter); and
+work in flight (any record under `inflight/` or `pending/`, or a
+generation's). Nothing settles an unconfigured key's open work, so the
+refusal prints the only route: re-enrol, let it settle, de-enrol, sweep.
+
+**How it stays inside the key.** `state_dir` and the key are each opened
+once without following a symlink, and every read, removal and audit write
+goes through those descriptors. Each directory the removal opens is bound
+to its mount ID (`/proc/self/fdinfo`) right after the open and compared
+with the key's, so a bind mount — even on the same filesystem — is never
+entered; that check exists only on Linux, so `--yes` refuses elsewhere
+(run it inside the router's container on any host). An
+`orphan_sweep_begin` audit line listing every planned removal is made
+durable before the first one, and an `orphan_swept` line after the last.
+If the key, `audit/` or the log is renamed or replaced while it runs, or a
+record cannot be made durable, the command exits 1 and says the sweep is
+INCOMPLETE; re-running it finishes the job. `--list` and `--dry-run` write
+nothing at all.
+
 ## Commands
 
 ```

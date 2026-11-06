@@ -25,6 +25,12 @@
                                  afterward. Refuses without `--yes`; `--dry-run` previews and removes nothing.
                                  Under a registry it never deletes a generation: it fences the current
                                  one and begins the next (router/generations.py).
+  sweep-orphan --list | KEY --dry-run | KEY --yes
+                                 the state a de-enrolment left: removes from state_dir/KEY, for a key
+                                 no configured instance owns, everything a reset would remove, and
+                                 keeps what a reset keeps (the audit log first). Refuses a configured
+                                 or aliased key, work in flight, a mount under the key; --yes needs
+                                 the router stopped and runs on Linux only (router/reset.py).
   generation new NAME --reason TEXT [--dry-run]
                                  under a registry: fence NAME's current generation and begin the next
                                  (for a connector counter reset the router cannot see). Needs the router
@@ -92,7 +98,7 @@ only. Stdlib only throughout.
 
 Exit codes: 0 ok; 1 status-missing, provision-refused, or
 reset-refused (unknown instance, namespace escape, or missing --yes), or
-generation-refused; 2 config error.
+generation-refused, or sweep-refused or incomplete; 2 config error.
 """
 
 from __future__ import annotations
@@ -108,7 +114,8 @@ from .generations import OperatorRefused, operator_migrate, operator_new
 from .lock import LockHeldError, acquire as acquire_lock
 from .peers import render_peers, render_peers_json
 from .provision import ProvisionError, format_env, format_report, provision, report
-from .reset import ResetError, plan_resets, reset_instances
+from .reset import (ResetError, SweepRefused, list_orphans, plan_resets, plan_sweep,
+                    reset_instances, sweep_orphan)
 from .service import run_forever, run_once
 from .status import render_discovery as status_render_discovery, NOT_WRITTEN_MSG, health as status_health, read as status_read, render as status_render
 from .util import NamespaceEscapeError
@@ -189,6 +196,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="print exactly what would be removed; remove nothing",
     )
+
+    p_sweep = sub.add_parser(
+        "sweep-orphan",
+        help="remove what a de-enrolment left under state_dir/KEY (keeps what a reset keeps)",
+    )
+    p_sweep.add_argument("key", nargs="?",
+                         help="the directory name under state_dir: the instance name, or its "
+                              "logical_id under a registry")
+    p_sweep.add_argument("--list", action="store_true",
+                         help="list every key a sweep could act on, and why; read only")
+    p_sweep.add_argument("--yes", action="store_true",
+                         help="actually sweep (required unless --dry-run or --list)")
+    p_sweep.add_argument("--dry-run", action="store_true",
+                         help="print exactly what would be removed and kept; change nothing")
 
     p_gen = sub.add_parser("generation", help="operator verbs on an instance's generations "
                                               "(under a registry)")
@@ -603,6 +624,49 @@ def _render_reset_summary(summary) -> str:
     return line
 
 
+def _sweep_orphan(cfg, args) -> int:
+    if args.list:
+        if args.key or args.yes or args.dry_run:
+            print("router: sweep-orphan: --list takes no KEY and no other flag", file=sys.stderr)
+            return 1
+        for key, why in list_orphans(cfg):
+            print(f"{key}\t{why}")
+        return 0
+    if not args.key:
+        print("router: sweep-orphan: pass a KEY, or --list", file=sys.stderr)
+        return 1
+    if args.yes and args.dry_run:
+        print("router: sweep-orphan: --yes or --dry-run, not both", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        try:
+            plan = plan_sweep(cfg, args.key)
+        except SweepRefused as e:
+            print(f"router: sweep-orphan {args.key}: refused: {e}", file=sys.stderr)
+            return 1
+        print(f"sweep-orphan {args.key!r} (dry-run — nothing removed):")
+        for entry in plan.remove:
+            print(f"  remove: {entry['path']} ({entry['kind']})")
+        for name in plan.kept:
+            print(f"  keep:   {name}")
+        return 0
+    if not args.yes:
+        print("router: sweep-orphan: refusing without --yes (pass --dry-run to preview first)",
+              file=sys.stderr)
+        return 1
+    try:
+        summary = sweep_orphan(cfg, args.key)
+    except SweepRefused as e:
+        print(f"router: sweep-orphan {args.key}: refused: {e}", file=sys.stderr)
+        return 1
+    if summary["outcome"] != "swept":
+        print(f"router: sweep-orphan {args.key}: INCOMPLETE: {summary['reason']} "
+              f"(removed {summary['removed']}; see state_dir/{args.key}/audit/)", file=sys.stderr)
+        return 1
+    print(f"swept {args.key}: removed {summary['removed']}, kept {summary['kept']}")
+    return 0
+
+
 def main(argv=None) -> int:
     # FIRST: this process's start, at full resolution, for status.json's
     # `process_started_ts` (taken before the config and any plugin load).
@@ -878,6 +942,9 @@ def main(argv=None) -> int:
         for summary in summaries:
             print(_render_reset_summary(summary))
         return 0
+
+    if args.command == "sweep-orphan":
+        return _sweep_orphan(cfg, args)
 
     if args.command == "generation":
         try:

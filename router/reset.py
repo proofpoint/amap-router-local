@@ -131,9 +131,14 @@ WHAT GETS TOUCHED, PER INSTANCE:
   anyone auditing `state_dir` is that "a marker exists for a name that is
   not a configured instance" is NOT evidence of a defect. It is the
   expected result of removing an instance, and a check that fails on it
-  will fail on any fleet that has ever retired a sandbox. Warn, name the
-  directory, and leave it: deleting it by hand is an operator's call, and
-  it discards an audit log this command would have preserved.
+  will fail on any fleet that has ever retired a sandbox.
+
+  The remedy for what is left is `sweep-orphan` (`plan_sweep` /
+  `sweep_orphan`, below): an operator verb that, with `--yes`, removes
+  from `state_dir/<key>` of a key NO configured instance owns everything
+  a reset would remove — and keeps exactly what a reset keeps (`_kept`),
+  the audit log first among it. Reset-then-de-enrol stays the cleaner
+  order; the sweep is for the directory that order did not empty.
 
 ORDERING — state, THEN mailbox, THEN state again (why a plain "state
 first" is not enough on its own):
@@ -234,7 +239,10 @@ symlink points at.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import stat
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -1043,3 +1051,628 @@ def reset_instances(cfg: RouterConfig, names: Iterable[str]) -> List[Dict[str, A
         return [_reset_one(cfg, name, inputs[name]) for name in names]
     finally:
         lk.release()
+
+
+# ---------------------------------------------------------------------------
+# sweep-orphan: the state a de-enrolment left behind
+# ---------------------------------------------------------------------------
+#
+# A key is ORPHANED when no configured instance owns `state_dir/<key>`: with no
+# registry the key is a name the config no longer lists; under one it is a
+# logical_id no configured name maps to and no active entry holds. The sweep
+# removes from it everything a reset would remove and keeps exactly what a
+# reset keeps (`_kept`, the same predicate, matched at the TOP LEVEL only). It
+# never removes the peer journal or its index: their bookkeeping is global
+# (`state_dir/peer-clock.json` lists every owner's root, and
+# `peerjournal._check_bookkeeping` goes blind for the WHOLE router if one
+# is missing), and retention of their records stays with the journal's own
+# `sweep()`, which already walks every owner under the global peer clock.
+#
+# Everything under the key is reached through ONE pinned directory fd (`kfd`)
+# opened O_NOFOLLOW from a pinned `state_dir` fd: the walk, and the audit log
+# the begin and completion records go to. Each directory the destructive walk
+# opens is bound to its MOUNT ID (`/proc/self/fdinfo/<fd>`) right after the
+# open and compared with the key's own, so a bind mount added at any moment —
+# even one on the same filesystem, which keeps st_dev — is never descended
+# into. That check exists only on Linux, so `--yes` runs only there; the
+# deployed router runs in its Linux container on every host.
+
+SWEEP_EVENT_BEGIN = "orphan_sweep_begin"
+SWEEP_EVENT_DONE = "orphan_swept"
+#: Printed with every work-in-flight refusal: nothing settles an unconfigured
+#: key's open work, so the route back through a configured instance is the
+#: only one.
+SWEEP_ROUTE = "re-enrol the instance, let its work settle, de-enrol, then sweep"
+_SWEEP_LOG = audit_mod.AUDIT_FILENAME
+
+
+class SweepRefused(Exception):
+    """A sweep refused BEFORE its begin record: nothing removed, nothing
+    written (except, for `--yes`, an `audit/` the begin step created)."""
+
+
+class _MountBoundary(Exception):
+    """A directory under the key is not on the key's own mount."""
+
+
+def _reserved_state_names() -> frozenset:
+    """Every top-level `state_dir` entry that is the router's own, never an
+    instance's, BUILT FROM the constants of the modules that write them, so
+    a new one cannot be missed by a hand-kept list (compared casefolded)."""
+    from . import aliases as aliases_mod, config as config_mod, peerbind, peerclock
+    from . import peerepochs, peerjournal, status as status_mod
+    names = set(config_mod.RESERVED_STATE_NAMES) | {
+        registry_mod.SEQ_DIR, aliases_mod.STORE_DIR, status_mod.STATUS_FILENAME,
+        lock_mod.LOCK_NAME, peerclock.CLOCK_FILE, peerbind.DECISION_KEY_FILE,
+        peerbind.REPLAY_DIR, peerjournal.REPLAY_DIR, peerjournal.VACANT_DIR,
+        peerjournal.HOST_OWNER, peerepochs.EPOCH_DIR, config_mod.RUNTIME_NS,
+    }
+    return frozenset(n.casefold() for n in names)
+
+
+def _is_reserved(key: str) -> bool:
+    from . import peerbind
+    return (key.casefold() in _reserved_state_names()
+            or key.startswith(peerbind.DECISION_KEY_STAGE_PREFIX))
+
+
+def _mnt_id(fd: int) -> int:
+    """The mount ID of the open file `fd` (Linux `/proc/self/fdinfo`). It
+    names the mount the fd was opened on for its whole life. Unreadable is a
+    refusal, never "the same"."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    raise SweepRefused("mount identity unreadable")
+
+
+def _mount_points() -> List[str]:
+    """Every mount point in this process's view (`/proc/self/mountinfo`,
+    field 5, octal escapes decoded). The early, path-naming refusal only:
+    the guard itself is the per-fd mount ID."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        raise SweepRefused("mount table unreadable") from None
+    out = []
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) > 4:
+            out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4]))
+    return out
+
+
+def _linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _sweep_report(cfg: RouterConfig):
+    """The registry, read WITHOUT writing its seq floor (a sweep never
+    advances it), or None with no registry."""
+    if cfg.registry_dir is None:
+        return None
+    report = registry_mod.report_for(cfg.registry_dir, cfg.state_dir, cfg.instances,
+                                     persist=False)
+    if report.state != "ok":
+        raise SweepRefused(f"registry unavailable: {report.state}")
+    return report
+
+
+def _key_names(cfg: RouterConfig, report, key: str) -> List[str]:
+    """The names `key` has answered to: itself with no registry; under one,
+    every registry entry's name, any state, with that logical_id."""
+    if report is None:
+        return [key]
+    return sorted({e.name for e in report.all_entries if e.logical_id == key})
+
+
+def _check_owner(cfg: RouterConfig, report, key: str) -> None:
+    """R1, R2, R4-R8, R10: is `key` a state key no configured instance or
+    live reference owns?"""
+    from . import config as config_mod
+    if report is None:
+        if not config_mod._NAME_RE.fullmatch(key):
+            raise SweepRefused("not a state key")
+        if registry_mod._ID_SHAPED.fullmatch(key):
+            # A logical_id's directory with no registry to map it: its
+            # generations would not be kept (`_kept` keeps them only under a
+            # registry), so it is refused rather than half-swept.
+            raise SweepRefused("a logical_id-shaped key needs the registry configured")
+    elif not registry_mod._LOGICAL_ID.fullmatch(key):
+        raise SweepRefused("not a state key")
+    if _is_reserved(key):
+        raise SweepRefused("reserved state_dir entry")
+    for name in sorted(cfg.instances):
+        if name == key:
+            raise SweepRefused("configured instance")
+    for name in sorted(cfg.instances):
+        if name.casefold() == key.casefold():
+            raise SweepRefused(f"casefolds to configured instance {name}")
+    if report is not None:
+        for e in report.all_entries:
+            if e.logical_id == key and e.name in cfg.instances:
+                raise SweepRefused(f"logical_id of configured instance {e.name}")
+        for e in report.all_entries:
+            if e.logical_id == key and e.state == "active":
+                raise SweepRefused("active registry entry")
+    _check_aliases(cfg, report, key)
+
+
+def _check_aliases(cfg: RouterConfig, report, key: str) -> None:
+    """R10: no alias that is still live (or cannot be shown not to be)
+    names the key. The decisions are the alias module's own, read only."""
+    if not cfg.aliases:
+        return
+    from . import aliases as aliases_mod
+    view = aliases_mod.prepare(cfg, report if report is not None else registry_mod.OFF,
+                               write=False)
+    names = {n.casefold() for n in _key_names(cfg, report, key)}
+    for a in cfg.aliases:
+        old_local = a.old.split("@")[0].casefold()
+        target = a.new.split("@")[0].casefold()
+        if old_local not in names and target not in names:
+            continue
+        d = view.decisions.get(a.old)
+        if d is None or d.status == aliases_mod.UNVERIFIABLE:
+            raise SweepRefused(f"alias table unverifiable: {a.old}")
+        if d.status != aliases_mod.INACTIVE:
+            raise SweepRefused(f"alias references KEY: {a.old}")
+
+
+def _lstat_at(dir_fd: int, name: str) -> Optional[os.stat_result]:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _list(dir_fd: int) -> List[str]:
+    return sorted(e.name for e in os.scandir(dir_fd))
+
+
+def _read_small(dir_fd: int, name: str) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        return os.read(fd, 64)
+    finally:
+        os.close(fd)
+
+
+def _counter_ok(dir_fd: int) -> bool:
+    """`transport/next_req_id`, if present, is a regular file holding a
+    counter `inflight` would accept."""
+    st = _lstat_at(dir_fd, inflight_mod.COUNTER_FILE)
+    if st is None:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        text = _read_small(dir_fd, inflight_mod.COUNTER_FILE).decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(inflight_mod._COUNTER_RE.fullmatch(text))
+
+
+def _with_dir(parent_fd: int, name: str, fn):
+    kind, fd = open_child_pinned(parent_fd, name)
+    if kind != "dir":
+        return False
+    try:
+        return fn(fd)
+    finally:
+        os.close(fd)
+
+
+def _kept_shape_ok(kfd: int, name: str, st: os.stat_result, blocker: bool) -> bool:
+    """R11: a kept entry has exactly the shape its owner writes."""
+    if name in (generations_mod.GEN_FILE, generations_mod.MIGRATION_FILE):
+        return stat.S_ISREG(st.st_mode)
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if name == generations_mod.BLOCKER:
+        return blocker
+    if name == audit_mod.AUDIT_DIR:
+        def audit_ok(afd):
+            lst = _lstat_at(afd, _SWEEP_LOG)
+            return lst is None or stat.S_ISREG(lst.st_mode)
+        return _with_dir(kfd, name, audit_ok)
+    if name == inflight_mod.TRANSPORT_STATE_DIR:
+        return _with_dir(kfd, name, _counter_ok)
+    if name.startswith(generations_mod.GEN_PREFIX):
+        def gen_ok(gfd):
+            tst = _lstat_at(gfd, inflight_mod.TRANSPORT_STATE_DIR)
+            if tst is None:
+                return True
+            return (stat.S_ISDIR(tst.st_mode)
+                    and _with_dir(gfd, inflight_mod.TRANSPORT_STATE_DIR, _counter_ok))
+        return _with_dir(kfd, name, gen_ok)
+    return True
+
+
+def _in_flight(kfd: int, cfg: RouterConfig) -> List[str]:
+    """R9: open work the key still holds: any entry under the top-level
+    in-flight directories (`inflight/`, `pending/`, `dsn-pending/`) and, under
+    a registry, under each generation's (`pending/`, `inflight/`). Present is
+    an obligation; the sweep never judges a record's state."""
+    found: List[str] = []
+
+    def entries(dfd: int, rel: str, names) -> None:
+        for n in names:
+            def collect(sub):
+                found.extend(f"{rel}{n}/{e}" for e in _list(sub))
+            _with_dir(dfd, n, collect)
+
+    entries(kfd, "", (inflight_mod.INFLIGHT_DIR,) + registry_mod._IN_FLIGHT_DIRS)
+    if cfg.registry_dir is not None:
+        for g in _list(kfd):
+            if g.startswith(generations_mod.GEN_PREFIX):
+                _with_dir(kfd, g, lambda gfd, g=g: entries(
+                    gfd, f"{g}/", registry_mod._GEN_IN_FLIGHT_DIRS))
+    return sorted(found)
+
+
+def _walk_plan(dfd: int, rel: str, mnt: Optional[int], dev: int,
+               out: List[Dict[str, Any]]) -> None:
+    """Everything under the directory `dfd`, as the removal will meet it:
+    `{"path", "kind", "size"}` per entry, children first. A directory on
+    another mount is a refusal here (it is never descended into)."""
+    for name in _list(dfd):
+        path = f"{rel}{name}"
+        st = _lstat_at(dfd, name)
+        if st is None:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            kind, sub = open_child_pinned(dfd, name)
+            if kind == "dir":
+                try:
+                    if os.fstat(sub).st_dev != dev or (mnt is not None and _mnt_id(sub) != mnt):
+                        raise SweepRefused(f"mount point under KEY: {path}")
+                    _walk_plan(sub, path + "/", mnt, dev, out)
+                finally:
+                    os.close(sub)
+            out.append({"path": path, "kind": "dir"})
+        elif stat.S_ISLNK(st.st_mode):
+            out.append({"path": path, "kind": "symlink"})
+        elif stat.S_ISREG(st.st_mode):
+            out.append({"path": path, "kind": "file", "size": st.st_size})
+        else:
+            out.append({"path": path, "kind": "other"})
+
+
+@dataclass
+class SweepPlan:
+    key: str
+    names: List[str]
+    registry_seq: Optional[int]
+    kept: List[str]
+    remove_top: List[str]
+    remove: List[Dict[str, Any]]
+
+
+def _pin_state_dir(cfg: RouterConfig) -> int:
+    """`state_dir` opened O_NOFOLLOW on its last component, and checked ONCE
+    to be the configured directory itself."""
+    try:
+        sfd = os.open(str(cfg.state_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise SweepRefused("state_dir is not a directory") from None
+    st, want = os.fstat(sfd), None
+    try:
+        want = os.stat(os.path.realpath(cfg.state_dir))
+    except OSError:
+        pass
+    if want is None or (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+        os.close(sfd)
+        raise SweepRefused("state_dir is not the configured directory")
+    return sfd
+
+
+def _pin_key(sfd: int, key: str, *, linux: bool) -> Tuple[int, Optional[int]]:
+    """R3: `state_dir/<key>` pinned as a real directory, never through a
+    symlink; on Linux, also not a mount point (its mount is `state_dir`'s)."""
+    st = _lstat_at(sfd, key)
+    if st is None or not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        raise SweepRefused("not a directory under state_dir")
+    if stat.S_ISLNK(st.st_mode):
+        raise SweepRefused("symlink refused")
+    kind, kfd = open_child_pinned(sfd, key)
+    if kind != "dir":
+        raise SweepRefused("not a directory under state_dir")
+    mnt = None
+    if linux:
+        try:
+            mnt = _mnt_id(kfd)
+            if _mnt_id(sfd) != mnt:
+                raise SweepRefused("mount point under KEY: .")
+        except SweepRefused:
+            os.close(kfd)
+            raise
+    return kfd, mnt
+
+
+def _check_mount_table(cfg: RouterConfig, key: str) -> None:
+    """The early, path-naming refusal (Linux): a mount point at or under
+    the key."""
+    real = os.path.realpath(Path(cfg.state_dir) / key)
+    for mp in _mount_points():
+        if mp == real or mp.startswith(real.rstrip("/") + "/"):
+            raise SweepRefused(f"mount point under KEY: {os.path.relpath(mp, real)}")
+
+
+def _plan(cfg: RouterConfig, key: str, sfd: int, kfd: int, mnt: Optional[int],
+          report) -> SweepPlan:
+    """R9, R11 and the removal list, read through the pinned fds."""
+    blocker = (cfg.registry_dir is not None
+               and generations_mod.is_recorded_blocker(cfg.state_dir, key))
+    kept, remove_top = [], []
+    for name in _list(kfd):
+        if _kept(cfg, name, blocker=blocker):
+            st = _lstat_at(kfd, name)
+            if st is not None and not _kept_shape_ok(kfd, name, st, blocker):
+                raise SweepRefused(f"kept entry has the wrong shape: {name}")
+            kept.append(name)
+        else:
+            remove_top.append(name)
+    work = _in_flight(kfd, cfg)
+    if work:
+        raise SweepRefused(f"work in flight: {', '.join(work)}; route: {SWEEP_ROUTE}")
+    dev = os.fstat(kfd).st_dev
+    remove: List[Dict[str, Any]] = []
+    for name in remove_top:
+        st = _lstat_at(kfd, name)
+        if st is None:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            kind, sub = open_child_pinned(kfd, name)
+            if kind == "dir":
+                try:
+                    if os.fstat(sub).st_dev != dev or (mnt is not None and _mnt_id(sub) != mnt):
+                        raise SweepRefused(f"mount point under KEY: {name}")
+                    _walk_plan(sub, name + "/", mnt, dev, remove)
+                finally:
+                    os.close(sub)
+            remove.append({"path": name, "kind": "dir"})
+        elif stat.S_ISREG(st.st_mode):
+            remove.append({"path": name, "kind": "file", "size": st.st_size})
+        else:
+            remove.append({"path": name, "kind": "symlink" if stat.S_ISLNK(st.st_mode)
+                           else "other"})
+    return SweepPlan(key=key, names=_key_names(cfg, report, key),
+                     registry_seq=getattr(report, "seq", None), kept=sorted(kept),
+                     remove_top=remove_top, remove=remove)
+
+
+def plan_sweep(cfg: RouterConfig, key: str) -> SweepPlan:
+    """Inspect, never mutate, what `sweep_orphan` would remove: every refusal
+    a real run makes, through the same pinned fds, with no lock, no audit
+    write, no directory created and no registry floor written."""
+    report = _sweep_report(cfg)
+    _check_owner(cfg, report, key)
+    sfd = _pin_state_dir(cfg)
+    try:
+        linux = _linux()
+        kfd, mnt = _pin_key(sfd, key, linux=linux)
+        try:
+            if linux:
+                _check_mount_table(cfg, key)
+            return _plan(cfg, key, sfd, kfd, mnt, report)
+        finally:
+            os.close(kfd)
+    finally:
+        os.close(sfd)
+
+
+def list_orphans(cfg: RouterConfig) -> List[Tuple[str, str]]:
+    """`(key, status)` for every directory under `state_dir` a sweep could
+    act on: "sweepable (N entries)", or "blocked: work in flight …". A key
+    any other check refuses is not an orphan and is not listed, nor is one
+    a sweep has already left holding only kept entries. Read only."""
+    try:
+        keys = sorted(e.name for e in os.scandir(cfg.state_dir)
+                      if e.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return []
+    out = []
+    for key in keys:
+        try:
+            plan = plan_sweep(cfg, key)
+        except SweepRefused as e:
+            if str(e).startswith("work in flight:"):
+                out.append((key, f"blocked: {e}"))
+            continue
+        if plan.remove_top:
+            out.append((key, f"sweepable ({len(plan.remove)} entries)"))
+    return out
+
+
+class _Audit:
+    """The key's audit log, opened RELATIVE TO the pinned key fd and held:
+    `A` and `L` are the (dev, ino) of the directory and file the fds name,
+    re-checked against their NAMES before each record and before success."""
+
+    def __init__(self, kfd: int, mnt: int, created: List[str]) -> None:
+        self.kfd = kfd
+        self.afd = self.lfd = -1
+        try:
+            self._open(kfd, mnt, created)
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self, kfd: int, mnt: int, created: List[str]) -> None:
+        if _lstat_at(kfd, audit_mod.AUDIT_DIR) is None:
+            os.mkdir(audit_mod.AUDIT_DIR, 0o700, dir_fd=kfd)
+            os.fsync(kfd)
+            created.append(audit_mod.AUDIT_DIR)
+        kind, afd = open_child_pinned(kfd, audit_mod.AUDIT_DIR)
+        if kind != "dir":
+            raise SweepRefused("kept entry has the wrong shape: audit")
+        self.afd = afd
+        if _mnt_id(afd) != mnt:
+            raise SweepRefused("mount point under KEY: audit")
+        new_log = _lstat_at(afd, _SWEEP_LOG) is None
+        self.lfd = os.open(_SWEEP_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                           0o600, dir_fd=afd)
+        if _mnt_id(self.lfd) != mnt:
+            raise SweepRefused(f"mount point under KEY: audit/{_SWEEP_LOG}")
+        a, l = os.fstat(afd), os.fstat(self.lfd)
+        if not (stat.S_ISDIR(a.st_mode) and stat.S_ISREG(l.st_mode) and l.st_nlink == 1
+                and l.st_dev == a.st_dev and a.st_uid == l.st_uid == os.geteuid()):
+            raise SweepRefused("kept entry has the wrong shape: audit/" + _SWEEP_LOG)
+        self.A, self.L = (a.st_dev, a.st_ino), (l.st_dev, l.st_ino)
+        if new_log:
+            os.fsync(afd)
+            created.append(f"{audit_mod.AUDIT_DIR}/{_SWEEP_LOG}")
+
+    def names_hold(self, sfd: int, key: str, K: Tuple[int, int]) -> Optional[str]:
+        """None while KEY, audit/ and log.jsonl still name the held objects;
+        else which name no longer does."""
+        for parent, name, want, isdir in ((sfd, key, K, True),
+                                          (self.kfd, audit_mod.AUDIT_DIR, self.A, True),
+                                          (self.afd, _SWEEP_LOG, self.L, False)):
+            st = _lstat_at(parent, name)
+            ok = (st is not None and (st.st_dev, st.st_ino) == want
+                  and (stat.S_ISDIR(st.st_mode) if isdir
+                       else stat.S_ISREG(st.st_mode) and st.st_nlink == 1))
+            if not ok:
+                return {key: "KEY"}.get(name, name)
+        return None
+
+    def write(self, line: bytes) -> None:
+        view = memoryview(line)
+        while view:
+            view = view[os.write(self.lfd, view):]
+        os.fsync(self.lfd)
+
+    def close(self) -> None:
+        for fd in (self.lfd, self.afd):
+            if fd >= 0:
+                os.close(fd)
+
+
+def _sweep_remove(parent_fd: int, name: str, mnt: int, dev: int, removed: List[str],
+                  rel: str) -> None:
+    """Remove `name` from `parent_fd`'s directory. A directory is opened
+    O_NOFOLLOW and its mount ID compared with the key's IMMEDIATELY after
+    the open, before anything inside it is listed or unlinked; emptied
+    through that fd, removed, and its parent fsynced."""
+    kind, sub = open_child_pinned(parent_fd, name)
+    if kind == "missing":
+        return
+    if kind == "dir":
+        try:
+            if _mnt_id(sub) != mnt or os.fstat(sub).st_dev != dev:
+                raise _MountBoundary(f"{rel}{name}")
+            for child in _list(sub):
+                _sweep_remove(sub, child, mnt, dev, removed, f"{rel}{name}/")
+        finally:
+            os.close(sub)
+        os.rmdir(name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    else:
+        os.unlink(name, dir_fd=parent_fd)
+    removed.append(f"{rel}{name}")
+
+
+def sweep_orphan(cfg: RouterConfig, key: str) -> Dict[str, Any]:
+    """`sweep-orphan KEY --yes`. Refuses (`SweepRefused`, nothing removed)
+    on anything `plan_sweep` refuses, off Linux, or with the drain lock
+    held. Otherwise: a DURABLE begin record, the removals, a DURABLE
+    completion record. The summary's `outcome` is "swept" only when the
+    completion record is durable and every held name still names its
+    object; anything else after the begin record is "incomplete"."""
+    if not _linux():
+        raise SweepRefused("sweep-orphan --yes is supported on Linux only")
+    try:
+        lk = lock_mod.acquire(cfg.state_dir)
+    except lock_mod.LockHeldError as e:
+        raise SweepRefused(f"drain lock held: {e}") from e
+    try:
+        report = _sweep_report(cfg)
+        _check_owner(cfg, report, key)
+        sfd = _pin_state_dir(cfg)
+        try:
+            kfd, mnt = _pin_key(sfd, key, linux=True)
+            try:
+                return _sweep_pinned(cfg, key, sfd, kfd, mnt, report)
+            finally:
+                os.close(kfd)
+        finally:
+            os.close(sfd)
+    finally:
+        lk.release()
+
+
+def _sweep_pinned(cfg: RouterConfig, key: str, sfd: int, kfd: int, mnt: int,
+                  report) -> Dict[str, Any]:
+    kst = os.fstat(kfd)
+    K = (kst.st_dev, kst.st_ino)
+    _check_mount_table(cfg, key)
+    plan = _plan(cfg, key, sfd, kfd, mnt, report)
+    if _mnt_id(kfd) != mnt:
+        raise SweepRefused("mount identity changed")
+    created: List[str] = []
+    try:
+        log = _Audit(kfd, mnt, created)
+    except OSError as e:
+        raise SweepRefused(f"audit log cannot be opened: {e}") from None
+    try:
+        broken = log.names_hold(sfd, key, K)
+        if broken is not None:
+            raise SweepRefused(f"{broken} replaced before the sweep began")
+        fields = {"key": key, "names": plan.names, "registry_seq": plan.registry_seq,
+                  "remove": plan.remove, "kept": plan.kept, "created": created,
+                  "euid": os.geteuid()}
+        try:
+            log.write(audit_mod.build_line(SWEEP_EVENT_BEGIN, key, fields))
+        except OSError as e:
+            raise SweepRefused(f"begin record not durable: {e}") from None
+        return _remove_and_complete(key, sfd, kfd, mnt, K, plan, log)
+    finally:
+        log.close()
+
+
+def _remove_and_complete(key: str, sfd: int, kfd: int, mnt: int, K: Tuple[int, int],
+                         plan: SweepPlan, log: _Audit) -> Dict[str, Any]:
+    removed: List[str] = []
+    aborted: Optional[str] = None
+    try:
+        for name in plan.remove_top:
+            _sweep_remove(kfd, name, mnt, K[0], removed, "")
+    except _MountBoundary as e:
+        aborted = f"mount boundary: {e}"
+    except SweepRefused as e:
+        aborted = str(e)
+    except OSError as e:
+        aborted = f"{type(e).__name__}: {e}"
+    summary: Dict[str, Any] = {"key": key, "removed": len(removed), "kept": plan.kept}
+    try:
+        os.fsync(kfd)
+    except OSError as e:
+        aborted = aborted or f"key directory not durable: {e}"
+    broken = log.names_hold(sfd, key, K)
+    if broken is not None:
+        aborted = aborted or f"{broken} replaced during sweep"
+    fields = {"key": key, "removed": removed, "kept": plan.kept}
+    if aborted:
+        fields["aborted"] = aborted
+    try:
+        log.write(audit_mod.build_line(SWEEP_EVENT_DONE, key, fields))
+        os.fsync(log.afd)
+    except OSError as e:
+        aborted = aborted or f"completion record not durable: {e}"
+    still = log.names_hold(sfd, key, K)
+    if still is not None:
+        aborted = aborted or f"{still} replaced during sweep"
+    summary["outcome"] = "incomplete" if aborted else "swept"
+    if aborted:
+        summary["reason"] = aborted
+        logger.error("sweep-orphan %s: INCOMPLETE (%s); removed %d", key, aborted, len(removed))
+    else:
+        logger.info("orphan swept %s: removed %d, kept %s", key, len(removed), plan.kept)
+    return summary
